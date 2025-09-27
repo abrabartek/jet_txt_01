@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8" />
+<title>Line‑glitch — pełny plik, puls, lag, dużo apli i specjalne</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.min.js"></script>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#fff}
+  canvas{display:block}
+</style>
+</head>
+<body>
+<script>
+// ============== KONFIG ==============
+const FONT_FAMILY = 'Helvetica'; // Book/Bold/Italic sterujemy textStyle
+const BASE_SIZES = [34, 38, 42, 48, 56];   // wielkości wierszy (snap)
+const LINE_H = 1.22;                        // krotność odstępu linii
+const MARGIN = 24;                          // pełna rama (mały margines)
+const SNAP_BASE_MS = 120;                   // bazowy krok (modulowany pulsem)
+const WORD_SHIFT_PROB = 0.9;                // rotacje/przetasowania słów
+const LINE_SWAP_PROB = 0.35;                // zamiany całych wierszy
+const SIZE_WORD_PROB = 0.35;                // skok rozmiaru całego słowa
+const SIZE_LETTER_PROB = 0.45;              // skok rozmiaru pojedynczej litery
+const HILITE_COUNT_PER_TICK = [30, 80];     // dużo apli (min,max)
+const HILITE_TYPES = ['letter','letter','letter','word','word','line']; // bias na litery
+const HILITE_COLORS = [
+  [255,40,40], [40,180,255], [255,210,40], [130,255,110], [220,120,255],
+  [255,110,90], [90,255,230], [255,150,40], [160,200,255], [255,160,200], [200,200,200]
+];
+// Uwaga: podwójny backslash, by w JS mieć jeden znak '\\'
+const SPECIALS = '§±#@%¢€¶•◦◆◇■□▮▯▰▱◼◻◊★☆✦✧/|\\—–+×÷∞≈≠¿?¡!{}[]<>^~`„”‚’¢µ¶Ω≈∆◌₿₹¥₩₽₴';
+const GLITCH_WORD_PROB = 0.9;         // prawdopodobieństwo wybrania słowa do glitcha (zwiększone)
+const SPECIAL_MULT = 5;               // pięciokrotnie więcej znaków specjalnych
+const UNDERSCORE_PROB = 0.35;         // szansa, że spacja narysuje się jako "_"
+
+// Puls tempa (LFO)
+const TEMPO_HZ = 0.25;                // częstotliwość bicia
+const TEMPO_MIN = 0.6, TEMPO_MAX = 1.6; // zakres mnożnika (wolniej..szybciej)
+
+// Delay (C4D‑like) globalny na całej kompozycji
+const LAG_K = 8.0;  // sprężyna (większe = szybciej)
+const LAG_D = 6.0;  // tłumienie (większe = mniej oscylacji)
+
+// ============== TEKST ==============
+// Bez enterów – ciąg.
+const USER_TEXT_RAW = `jeszcze słabo światło się tli, w lokalu nie ma już gości, znowu wysłałem tobie list, troche miłosny, i kiedy całe miasto śpi, znów szukam tamtych emocji, ale nie znajdę już ich dziś, jak utonę w ciemności, ostatni gasi światło i zamyka drzwi, choć zasnac nie jest łatwo kiedy ściga mnie myśl, chyba bym odwiedził jasna, moja anxiety działa jak talerz, ostatni gasi światło i zamyka grę, choć zamknac ja nie latwo jak nie znika cel, w pokoju wciąż jest jasno a my siedzimy tam dalej`;
+
+// ============== STAN ==============
+let lines = []; // { id, words:[Word], size, ascent, descent, y, hilite:{col,ttl}|null }
+let lastTick = 0; // czas ostatniego kroku
+let spaceWidth = 12;
+let tempoPhase = 0; // dla LFO
+let gLag = { x:0, y:0, vx:0, vy:0 };
+let gTarget = { x:0, y:0 };
+
+class Word {
+  constructor(text){
+    this.base = text;                  // oryginał bez spacji
+    this.view = text;                  // z potencjalnym glitchem
+    this.sizeK = 1.0;                  // skala słowa (remap 0.2..2)
+    this.hilite = null;                // {col:[r,g,b], ttl}
+    this.letterScale = new Map();      // index->k (dla pojedynczych liter)
+    this.letterGlitch = new Map();     // index->ch (specjalny znak)
+    this.letterHilite = new Set();     // indeksy liter z aplą
+    this.italic = Math.random() < 0.35; // losowa kursywa na starcie
+    this.bold = Math.random() < 0.55;   // preferuj bold (book≈normal, bold≈pogrubiony)
+  }
+}
+
+function splitWords(str){ return str.trim().split(/\s+/).filter(Boolean); }
+
+function setup(){
+  createCanvas(window.innerWidth, window.innerHeight);
+  textFont(FONT_FAMILY);
+  textAlign(LEFT, BASELINE);
+  layoutAll();
+  runSelfTests();
+}
+
+function windowResized(){ resizeCanvas(window.innerWidth, window.innerHeight); layoutAll(); }
+
+function layoutAll(){
+  background(0);
+  const wordsSrc = splitWords(USER_TEXT_RAW);
+  // powiel, żeby starczyło
+  const many = []; for(let r=0;r<80;r++) many.push(...wordsSrc);
+
+  lines = [];
+  let idx = 0, y = MARGIN, lineId = 0;
+  while(y < height - MARGIN){
+    const baseSize = BASE_SIZES[lineId % BASE_SIZES.length];
+    textSize(baseSize);
+    const asc = textAscent(), desc = textDescent();
+    const lineH = (asc + desc) * LINE_H;
+    const yBase = y + asc;
+
+    const lineWords = [];
+    let x = MARGIN; spaceWidth = textWidth(' ');
+    while(x < width - MARGIN){
+      const wText = many[idx % many.length];
+      const W = textWidth(wText);
+      const nextX = (lineWords.length? x + spaceWidth + W : x + W);
+      if(nextX > width - MARGIN) break;
+      lineWords.push(new Word(wText));
+      x = nextX; idx++;
+    }
+    if(lineWords.length===0) break;
+    lines.push({ id: lineId, words: lineWords, size: baseSize, ascent: asc, descent: desc, y: yBase, hilite: null });
+    y += lineH; lineId++;
+  }
+  lastTick = millis();
+}
+
+function draw(){
+  background(0);
+  const now = millis();
+  const dt = deltaTime/1000;
+  // LFO
+  const TAU_LOCAL = (typeof TAU!=='undefined')?TAU:Math.PI*2;
+  tempoPhase = (tempoPhase + dt * TEMPO_HZ * TAU_LOCAL) % TAU_LOCAL;
+  const lfo = 0.5 + 0.5*Math.sin(tempoPhase);
+  const tempoK = TEMPO_MIN + (TEMPO_MAX - TEMPO_MIN) * lfo; // 0.6..1.6
+
+  // modulowany interwał snapa
+  const currentInterval = SNAP_BASE_MS / tempoK;
+  if(now - lastTick >= currentInterval){
+    tickSnap(tempoK);
+    lastTick = now;
+    // w szczycie pulsu przesuń cel globalny
+    if(lfo>0.85 || lfo<0.15){
+      const pulse = (lfo>0.85)?1:-1;
+      gTarget.x = constrain(gTarget.x + random(-8,8)*pulse, -40, 40);
+      gTarget.y = constrain(gTarget.y + random(-4,4)*pulse, -30, 30);
+    }
+  }
+
+  // aktualizacja laga (sprężyna + tłumienie)
+  updateGlobalLag(dt);
+  push();
+  translate(gLag.x, gLag.y);
+  renderAll(now, tempoK);
+  pop();
+}
+
+function tickSnap(tempoK = 1){
+  // 1) Ruch blokowy słów
+  for(const L of lines){
+    if(random() < WORD_SHIFT_PROB){
+      if(random()<0.5){ rotateArray(L.words, random()<0.5?-1:1); }
+      else if(L.words.length>1){ const i=floor(random(L.words.length-1)); const t=L.words[i]; L.words[i]=L.words[i+1]; L.words[i+1]=t; }
+    }
+    // Losowo zmień kursywę / bold na niektórych słowach
+    if(random() < 0.4 && L.words.length){ const w=random(L.words); w.italic = !w.italic; }
+    if(random() < 0.5 && L.words.length){ const w=random(L.words); w.bold = !w.bold; }
+  }
+  // 2) Zamiana całych wierszy
+  if(lines.length>1 && random() < LINE_SWAP_PROB){ const r=floor(random(lines.length-1)); const t=lines[r]; lines[r]=lines[r+1]; lines[r+1]=t; }
+
+  // 3) Aple: dużo i z biasem na litery (ilość modulowana tempem)
+  const aplBase = floor(random(HILITE_COUNT_PER_TICK[0], HILITE_COUNT_PER_TICK[1]+1));
+  const aplCount = aplBase + floor(aplBase * (tempoK-1)*0.7);
+  for(let k=0;k<aplCount;k++) spawnHilite();
+
+  // 4) Skoki rozmiarów (remap 0.2..2) — częściej przy szybszym tempie
+  if(random() < SIZE_WORD_PROB*tempoK){ const L=random(lines); if(L&&L.words.length){ const w=random(L.words); w.sizeK = random(0.2, 2.0); }}
+  if(random() < SIZE_LETTER_PROB*tempoK){ const L=random(lines); if(L&&L.words.length){ const w=random(L.words); const i=floor(random(max(1,w.view.length))); w.letterScale.set(i, random(0.2, 2.0)); }}
+
+  // 5) Glitch — pięciokrotnie więcej znaków specjalnych
+  if(random() < GLITCH_WORD_PROB*tempoK){
+    // glitchnij kilka losowych słów naraz
+    const wordsToGlitch = 1 + floor(random(1, 4));
+    for(let g=0; g<wordsToGlitch; g++){
+      const L=random(lines); if(!(L&&L.words.length)) continue;
+      const w=random(L.words);
+      if(w.base.length){
+        const n = SPECIAL_MULT * (1 + floor(random(1, Math.max(2, Math.ceil(w.base.length*0.4)))));
+        for(let k=0;k<n;k++){
+          const idx = floor(random(w.base.length));
+          const ch = SPECIALS.charAt(floor(random(SPECIALS.length)));
+          w.letterGlitch.set(idx, ch);
+          const ttl = 100 + floor(random(260));
+          setTimeout(()=>{ w.letterGlitch.delete(idx); }, ttl);
+        }
+      }
+    }
+  }
+
+  // 6) Wygaszanie
+  for(const L of lines){
+    if(L.hilite){ L.hilite.ttl -= SNAP_BASE_MS; if(L.hilite.ttl<=0) L.hilite=null; }
+    for(const w of L.words){
+      if(w.hilite){ w.hilite.ttl -= SNAP_BASE_MS; if(w.hilite.ttl<=0) w.hilite=null; }
+      for(const [i,k] of w.letterScale){ if(random()<0.06) w.letterScale.delete(i); }
+      if(w.letterHilite.size && random()<0.4) w.letterHilite.clear();
+    }
+  }
+}
+
+function spawnHilite(){
+  // mocny bias na litery, rzadziej słowa, bardzo rzadko całe linie
+  const typ = random(HILITE_TYPES);
+  if(typ==='line' && lines.length && random()<0.12){
+    const L=random(lines); L.hilite = { col: random(HILITE_COLORS), ttl: 150 + floor(random(400)) }; return;
+  }
+  const L = random(lines); if(!L||!L.words.length) return;
+  if(typ==='word' && random()<0.55){ const w=random(L.words); w.hilite = { col: random(HILITE_COLORS), ttl: 180 + floor(random(520)) }; return; }
+  // letter hilite: wybierz kilka liter w losowych słowach (o ile nie specjalne)
+  const w = random(L.words); if(!w.view.length) return; const count = 1 + floor(random(1, Math.max(2, Math.ceil(w.view.length*0.5))));
+  for(let i=0;i<count;i++){ const idx=floor(random(w.view.length)); if(!w.letterGlitch.has(idx)) w.letterHilite.add(idx); }
+}
+
+function renderAll(now, tempoK=1){
+  noStroke(); fill(255);
+  // per‑linia turbulencja skali: mapuj noise → [1,5]
+  const t = now * 0.0006; // prędkość turbulencji
+  let yCursor = MARGIN;
+  for(let li=0; li<lines.length; li++){
+    const L = lines[li];
+    // turbulencja
+    const n = (typeof noise==='function') ? noise(li*0.37 + t, li*0.11 + t*0.7) : random();
+    const lineScale = 1 + n*4; // 1..5
+
+    const baseSize = L.size * lineScale;
+    textFont(FONT_FAMILY);
+    textSize(baseSize);
+    const lineH = (L.ascent + L.descent) * LINE_H * lineScale;
+    let x = MARGIN; const baseY = yCursor + (L.ascent * lineScale);
+
+    // Apla całej linii
+    if(L.hilite){ const c=L.hilite.col; fill(c[0], c[1]||c[0], c[2]||c[0], 170); rect(MARGIN-6, baseY - baseSize - 4, width-2*MARGIN+12, baseSize + 12); fill(255); }
+
+    for(const w of L.words){
+      // szerokość słowa z uwzględnieniem per‑litera skali
+      let wordW = 0;
+      for(let i=0;i<w.view.length;i++){
+        const scale = (w.letterScale.get(i) ?? w.sizeK) * lineScale;
+        textSize(L.size * scale);
+        wordW += textWidth(w.view[i]);
+      }
+
+      // Apla słowa
+      if(w.hilite){ const c=w.hilite.col; fill(c[0], c[1]||c[0], c[2]||c[0], 210); rect(x - 6, baseY - baseSize - 5, wordW + 12, baseSize + 12, 3); fill(255); }
+
+      // Styl per słowo (bold/book + italic)
+      setWordTextStyle(w);
+
+      // Tekst, ewentualne aple liter (bez SPECIALS)
+      for(let i=0;i<w.view.length;i++){
+        const chOrig = w.view[i];
+        const ch = w.letterGlitch.has(i) ? w.letterGlitch.get(i) : chOrig;
+        const scale = (w.letterScale.get(i) ?? w.sizeK) * lineScale;
+        const sz = L.size * scale;
+        textSize(sz);
+        const cw = textWidth(ch);
+
+        // letter apla — tylko gdy nie SPECIAL
+        if(w.letterHilite.has(i) && SPECIALS.indexOf(ch)===-1){ const c = random(HILITE_COLORS); fill(c[0], c[1]||c[0], c[2]||c[0], 210); rect(x-3, baseY - sz - 4, cw + 6, sz + 9, 2); fill(255); }
+
+        text(ch, x, baseY);
+        x += cw;
+      }
+
+      // odstęp po słowie: losowo narysuj podkreślnik zamiast spacji
+      textSize(baseSize);
+      if(random() < UNDERSCORE_PROB){
+        const cw = textWidth('_');
+        text('_', x, baseY);
+        x += cw;
+      } else {
+        x += textWidth(' ');
+      }
+    }
+
+    yCursor += lineH;
+  }
+}
+
+function setWordTextStyle(w){
+  if(w.bold && w.italic) { textStyle(BOLDITALIC); return; }
+  if(w.bold) { textStyle(BOLD); return; }
+  if(w.italic) { textStyle(ITALIC); return; }
+  textStyle(NORMAL);
+}
+
+// ============== POMOCNICZE ==============
+function rotateArray(arr, dir){ if(!arr.length) return; if(dir<0) arr.push(arr.shift()); else arr.unshift(arr.pop()); }
+
+function updateGlobalLag(dt){
+  // sprężyna (położenie -> cel) + tłumienie (na prędkości)
+  const ax = LAG_K * (gTarget.x - gLag.x) - LAG_D * gLag.vx;
+  const ay = LAG_K * (gTarget.y - gLag.y) - LAG_D * gLag.vy;
+  gLag.vx += ax * dt; 
+  gLag.vy += ay * dt;
+  gLag.x  += gLag.vx * dt; 
+  gLag.y  += gLag.vy * dt;
+  // lekki dryf celu, żeby nie „zastygał”
+  if (Math.random() < 0.02) {
+    gTarget.x = constrain(gTarget.x + random(-2, 2), -40, 40);
+    gTarget.y = constrain(gTarget.y + random(-1, 1), -30, 30);
+  }
+}
+
+// ============== SELF‑TESTS (konsola) ==============
+function runSelfTests(){
+  try{
+    console.groupCollapsed('%cSelf‑tests','color:#7bd');
+    console.assert(typeof createCanvas==='function', 'p5 loaded');
+    console.assert(Array.isArray(lines), 'lines array exists');
+    if(lines.length===0) layoutAll();
+    const wordCount = lines.reduce((acc,L)=>acc+L.words.length,0);
+    console.assert(lines.length>0, 'at least one line laid out');
+    console.assert(wordCount>0, 'words are present');
+    // smoke: spawnHilite / tickSnap / render
+    spawnHilite();
+    tickSnap(1.0);
+    const fakeNow = millis();
+    renderAll(fakeNow, 1.0);
+    // SPECIALS zawiera backslash
+    console.assert(SPECIALS.indexOf('\\')!==-1, 'SPECIALS contains \\');
+    console.groupEnd();
+  }catch(e){ console.warn('Self‑tests error:', e); }
+}
+</script>
+</body>
+</html>
